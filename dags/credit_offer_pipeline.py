@@ -12,17 +12,24 @@ from airflow.models.param import Param
 log = logging.getLogger(__name__)
 
 
-def _safe_audit(context: dict, status: str, rows_affected: int | None = None, details: str | None = None) -> None:
+def _safe_audit(
+    context: dict,
+    status: str,
+    reference_date: str | None = None,
+    rows_affected: int | None = None,
+    details: str | None = None,
+) -> None:
     """Registra eventos de ciclo de vida sem mascarar exceções da task."""
     try:
         from src.db import get_engine, log_audit_event
 
         ti = context["task_instance"]
+        resolved_date = reference_date or context.get("ds")
         log_audit_event(
             get_engine(),
             dag_id=ti.dag_id,
             run_id=str(context.get("run_id", "")),
-            reference_date=context.get("ds"),
+            reference_date=resolved_date,
             task_id=ti.task_id,
             status=status,
             try_number=ti.try_number,
@@ -113,6 +120,7 @@ def credit_offer_pipeline():
         _safe_audit(
             context,
             status="SUCCESS",
+            reference_date=ds,
             rows_affected=result["rows_ingested"],
             details=json.dumps(result),
         )
@@ -127,6 +135,7 @@ def credit_offer_pipeline():
         _safe_audit(
             context,
             status="SUCCESS",
+            reference_date=ds,
             rows_affected=result["rows_silver"],
             details=json.dumps(result),
         )
@@ -141,6 +150,7 @@ def credit_offer_pipeline():
         _safe_audit(
             context,
             status="SUCCESS",
+            reference_date=ds,
             rows_affected=result["rows_features"],
             details=json.dumps(result),
         )
@@ -155,6 +165,7 @@ def credit_offer_pipeline():
         _safe_audit(
             context,
             status="SUCCESS",
+            reference_date=ds,
             rows_affected=result["total_training_customers"],
             details=json.dumps(result),
         )
@@ -169,6 +180,7 @@ def credit_offer_pipeline():
         _safe_audit(
             context,
             status="SUCCESS",
+            reference_date=ds,
             rows_affected=result["offers_written"],
             details=json.dumps(result),
         )
@@ -206,6 +218,7 @@ def credit_offer_pipeline():
         _safe_audit(
             context,
             status="SUCCESS",
+            reference_date=ds,
             rows_affected=row["offers_cnt"],
             details=json.dumps(summary),
         )
