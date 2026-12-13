@@ -1,0 +1,354 @@
+# Relatório Técnico — Motor de Score e Oferta de Crédito Bancário
+
+**Curso / Disciplina:** Pós-graduação PUC Minas · Orquestração de Workflow — Projeto Final
+**Stack:** Apache Airflow 2.10.5 · MLflow 2.17.2 · PostgreSQL 16 · scikit-learn 1.5.2 · Docker Compose
+**Autor:** André Luís da Silva Lazarini (trabalho individual)
+**Repositório:** <https://github.com/adelazarini/worklow-final> · **Vídeo:** _[link do pitch]_
+
+> Todos os números deste relatório foram obtidos executando o pipeline a partir do zero (`docker compose down -v` → `up`) e consultando o Postgres e o MLflow. Os comandos para reproduzi-los estão no [Apêndice A](#apêndice-a--consultas-para-reproduzir-as-evidências).
+
+---
+
+## 1. Resumo executivo
+
+O projeto implementa, de ponta a ponta, o processo que um banco executa para **decidir a quem oferecer crédito, com qual limite e a qual taxa**. A cada execução diária, o Airflow orquestra seis tarefas: ingere um lote de clientes, limpa e padroniza os dados, calcula atributos de risco, treina e compara três modelos no MLflow, aplica a política de crédito e valida a consistência do resultado.
+
+| Indicador | Resultado |
+|---|---|
+| Base | 30.000 clientes (UCI), em 10 lotes de 3.000 |
+| Tempo de uma execução completa | ≈ 16 s (lote de 3.000 clientes) |
+| Melhor modelo (execução com 6.000 clientes) | Random Forest — AUC 0,774 · KS 0,411 (validação hold-out de 20 %) |
+| Separação entre faixas de risco | Inadimplência real de **4,5 % (faixa A)** a **60,8 % (faixa D)** |
+| Idempotência | Reexecutar um dia mantém 3.000 linhas/3.000 clientes únicos e **não cria nova versão de modelo** |
+| Resiliência | Falha simulada → retry automático em ≈ 22 s → sucesso na 2ª tentativa, tudo auditado |
+| Testes unitários | 10/10 passando |
+
+---
+
+## 2. Problema e contexto
+
+Decidir crédito exige combinar três coisas que, quando feitas à mão ou em scripts soltos, falham de forma silenciosa:
+
+1. **Dados novos chegam todo dia** e podem falhar na origem (core bancário, bureau de crédito).
+2. **O modelo de risco precisa ser reavaliado** conforme a base cresce, com rastreabilidade de qual versão tomou cada decisão.
+3. **Reprocessar não pode gerar duplicidade** nem alterar decisões passadas sem registro.
+
+O pipeline resolve os três pontos: orquestração com retry e auditoria (Airflow), versionamento de modelos com `@champion` (MLflow) e gravações idempotentes (`UPSERT`) em todas as camadas.
+
+---
+
+## 3. Dados
+
+**Fonte:** *Default of Credit Card Clients* — UCI Machine Learning Repository, licença CC BY 4.0
+(<https://archive.ics.uci.edu/dataset/350/default+of+credit+card+clients>).
+
+- 30.000 clientes, 25 colunas, sem valores nulos, **22,12 % de inadimplentes** (`default_payment_next_month`).
+- O arquivo está versionado em `data/raw/`, então o projeto roda **sem internet e sem login** em qualquer máquina.
+- Por ser um arquivo estático, a chegada diária de dados é **simulada**: os clientes são divididos deterministicamente em 10 lotes de 3.000 por `(customer_id − 1) mod 10`, e a data de execução escolhe o lote por `data.toordinal() mod 10`. Os testes confirmam que os 10 lotes cobrem os 30.000 clientes sem sobreposição.
+
+### 3.1 Qualidade dos dados (camada Silver)
+
+Em 6.000 clientes processados (2 lotes), a camada Silver encontrou e tratou:
+
+| Anomalia | Ocorrências | Tratamento |
+|---|---|---|
+| `education` fora do domínio documentado (0, 5, 6) | 66 | Normalizado para `4` (outros) e anotado em `data_quality_notes` |
+| `marriage = 0` (não documentado) | 10 | Normalizado para `3` (outros) |
+| Fatura do mês corrente negativa (saldo credor) | 117 | Mantida; tratada como uso de limite = 0 nas features |
+| Duplicidade, idade < 18 ou limite ≤ 0 | 0 nesta base | Regras existem e são cobertas por teste unitário |
+
+---
+
+## 4. Arquitetura
+
+```mermaid
+flowchart LR
+    CSV["CSV UCI<br/>30.000 clientes<br/>10 lotes de 3.000"]
+
+    subgraph AF["Apache Airflow — LocalExecutor — @daily"]
+        direction LR
+        T1["ingest_bronze"] --> T2["transform_silver"] --> T3["build_features"] --> T4["train_models"] --> T5["score_and_offer"] --> T6["validate_outputs"]
+    end
+
+    subgraph PG["PostgreSQL 16 — banco credit"]
+        B[("bronze.credit_applications")]
+        S[("silver.credit_applications")]
+        F[("gold.customer_features")]
+        O[("gold.credit_offers<br/>gold.offer_batch_summary")]
+        A[("gold.pipeline_audit_log")]
+    end
+
+    subgraph ML["MLflow :5001"]
+        EXP["Tracking<br/>métricas, parâmetros, gráficos"]
+        REG["Model Registry<br/>credit_default_model @champion"]
+    end
+
+    CSV --> T1 -->|UPSERT| B
+    B --> T2 -->|UPSERT| S
+    S --> T3 -->|UPSERT| F
+    F --> T4 --> EXP --> REG
+    REG -->|carrega @champion| T5 -->|UPSERT| O
+    T1 & T2 & T3 & T4 & T5 & T6 -.->|eventos SUCCESS / RETRY / FAILED| A
+```
+
+### 4.1 Serviços (Docker Compose)
+
+| Serviço | Imagem | Porta no host | Função |
+|---|---|---|---|
+| `postgres` | `postgres:16` | 5433 | Três bancos: `airflow`, `mlflow`, `credit` |
+| `mlflow` | `python:3.11-slim` + MLflow 2.17.2 | 5001 | Tracking server e Model Registry (`--serve-artifacts`) |
+| `airflow-init` | Airflow 2.10.5 | — | Migra o banco e cria o usuário admin |
+| `airflow-webserver` | Airflow 2.10.5 | 8080 | Interface de observabilidade |
+| `airflow-scheduler` | Airflow 2.10.5 | — | Agendamento e execução (`LocalExecutor`) |
+
+### 4.2 Camadas de dados (Medalhão)
+
+| Camada | Tabela | Chave primária | Conteúdo |
+|---|---|---|---|
+| Bronze | `bronze.credit_applications` | `(customer_id, reference_date)` | Cópia fiel do lote + `batch_slot` e `ingested_at` |
+| Silver | `silver.credit_applications` | `(customer_id, reference_date)` | Deduplicada, tipada, categorias normalizadas, rótulos e `data_quality_notes` |
+| Gold | `gold.customer_features` | `(customer_id, reference_date)` | 17 atributos numéricos + 3 categóricos + alvo |
+| Gold | `gold.credit_offers` | `(customer_id, reference_date)` | PD, score, faixa, status, limite aprovado, taxa, versão do modelo e `mlflow_run_id` |
+| Gold | `gold.offer_batch_summary` | `reference_date` | KPIs por lote |
+| Gold | `gold.pipeline_audit_log` | `id` | Trilha de execução (sucesso, retry, falha) |
+
+A chave composta é a base da idempotência: todo `INSERT` usa `ON CONFLICT (...) DO UPDATE`.
+
+---
+
+## 5. Orquestração (Airflow)
+
+A DAG `credit_offer_pipeline` roda `@daily`, com `max_active_runs=1` e `catchup=False`.
+
+| # | Tarefa | O que faz | Saída (execução de 3.000 clientes) |
+|---|---|---|---|
+| 1 | `ingest_bronze` | Seleciona o lote do dia e faz UPSERT na Bronze | 3.000 linhas |
+| 2 | `transform_silver` | Limpa, normaliza e deduplica | 3.000 linhas |
+| 3 | `build_features` | Calcula os atributos de risco | 3.000 linhas |
+| 4 | `train_models` | Treina 3 modelos e atualiza o Registry | 3.000 ou 6.000 clientes (acumulado) |
+| 5 | `score_and_offer` | Pontua com o `@champion` e aplica a política | 3.000 ofertas |
+| 6 | `validate_outputs` | Garante que as contagens batem entre camadas e não há duplicidade | Falha a DAG se houver inconsistência |
+
+**Resiliência.** `retries=3`, `retry_delay=15 s` com backoff exponencial (teto de 2 min), `on_retry_callback` e `on_failure_callback`. Ambos gravam em `gold.pipeline_audit_log`. A tarefa `ingest_bronze` aceita o parâmetro `simulate_transient_failure`, que força um `ConnectionError` na primeira tentativa, para demonstrar o retry sem depender de uma falha real.
+
+**Parâmetros em tempo de execução** (botão *Trigger DAG w/ config*): `simulate_transient_failure` (booleano) e `batch_slot` (0–9, opcional).
+
+---
+
+## 6. Modelagem e MLflow
+
+### 6.1 Atributos (camada Gold)
+
+Além de `limit_bal`, idade, sexo, escolaridade, estado civil e o histórico de status de pagamento (`pay_1..pay_6`), o pipeline deriva:
+
+| Atributo | Interpretação de negócio |
+|---|---|
+| `utilization_m1`, `avg_utilization_6m` | Quanto do limite o cliente usa (mês atual e média de 6 meses) |
+| `latest_delay_m1`, `max_delay_6m`, `delinquent_months_6m` | Atraso recente, pior atraso e quantos meses em atraso |
+| `total_bill_6m`, `total_pay_6m`, `payment_ratio_6m` | Capacidade de amortização |
+| `bill_trend_m1_m6` | A dívida está crescendo ou caindo |
+
+### 6.2 Comparação de modelos
+
+A cada execução, o pipeline treina as três famílias sobre **todos os clientes acumulados até a data** (split 80/20 estratificado, `random_state=42`) e registra cada uma como uma *run* no MLflow, com parâmetros, métricas e três gráficos (curva ROC, matriz de confusão e distribuição de PD).
+
+| Execução | Modelo | Clientes | AUC | PR-AUC | KS | Brier |
+|---|---|---|---|---|---|---|
+| 2026-12-12 | Regressão Logística | 3.000 | 0,766 | 0,525 | 0,428 | 0,138 |
+| 2026-12-12 | **Random Forest** | 3.000 | **0,785** | 0,560 | 0,433 | **0,136** |
+| 2026-12-12 | Gradient Boosting | 3.000 | 0,764 | 0,498 | 0,419 | 0,147 |
+| 2026-12-13 | Regressão Logística | 6.000 | 0,763 | 0,516 | 0,418 | 0,141 |
+| 2026-12-13 | **Random Forest** | 6.000 | **0,774** | 0,544 | 0,411 | **0,138** |
+| 2026-12-13 | Gradient Boosting | 6.000 | 0,757 | 0,520 | 0,394 | 0,142 |
+
+Todas as métricas foram medidas no conjunto de validação (20 %), que o modelo não viu no treino. O Random Forest vence em AUC nas duas execuções. Um AUC próximo de 0,78 é o patamar típico deste dataset público.
+
+> **Leitura honesta dos números.** Com o limiar padrão de 0,5, o *recall* fica entre 0,27 e 0,38: o modelo deixa passar muitos inadimplentes se for usado como classificador binário. Por isso o pipeline **não usa 0,5**. Ele usa a probabilidade (PD) diretamente, em faixas de risco, o que torna a **calibração** (Brier) tão importante quanto a discriminação (AUC/KS).
+
+### 6.3 Governança do modelo (`@champion`)
+
+O Registry guarda cada modelo registrado como uma versão, e o alias `@champion` aponta para a versão em produção. As regras de promoção são:
+
+- Sem campeão ainda: o melhor da execução é promovido.
+- **Backfill** (data anterior à do campeão atual): **nunca** derruba o campeão, pois foi treinado com menos dados.
+- Execução nova: promove se o AUC não piorar ou se a base de treino cresceu.
+- Cada versão guarda as tags `training_reference_date` e `training_rows`, que identificam de qual execução ela veio.
+
+---
+
+## 7. Política de crédito e resultado de negócio
+
+A probabilidade de inadimplência (`pd_score`) vira um **score de 0 a 1000** (`(1 − PD) × 1000`) e é combinada com uma regra de alçada:
+
+| Condição | Faixa | Decisão | Limite | Taxa mensal |
+|---|---|---|---|---|
+| `pay_1 ≥ 2` (atraso recente) | D | Recusado | 0 | — |
+| PD < 0,12 | A | Aprovado | +30 % | 1,99 % |
+| 0,12 ≤ PD < 0,22 | B | Aprovado | +10 % | 2,99 % |
+| 0,22 ≤ PD < 0,35 | C | Aprovado com restrição | 80 % do atual | 4,49 % |
+| PD ≥ 0,35 | D | Recusado | 0 | — |
+
+Limites são arredondados a múltiplos de 100, com piso de 5.000 e teto de 1.500.000.
+
+### 7.1 Resultado do lote de 2026-12-13 (3.000 clientes)
+
+| Faixa | Decisão | Clientes | PD média | Score médio | Taxa | Limite médio aprovado |
+|---|---|---|---|---|---|---|
+| A | Aprovado | 1.209 | 0,073 | 927 | 1,99 % | 289.720 |
+| B | Aprovado | 851 | 0,163 | 837 | 2,99 % | 172.807 |
+| C | Aprovado com restrição | 361 | 0,275 | 725 | 4,49 % | 90.274 |
+| D | Recusado | 579 | 0,554 | 446 | — | 0 |
+
+Taxa de aprovação do lote: **80,7 %** (2.060 aprovados + 361 com restrição, de 3.000). Limite total atual NT\$ 507,1 mi → aprovado NT\$ 529,9 mi (valores do dataset original, em dólares taiwaneses novos).
+
+### 7.2 A política separa bem o risco?
+
+Cruzando a faixa atribuída com a inadimplência que de fato ocorreu (6.000 clientes):
+
+| Faixa | Clientes | Inadimplência observada |
+|---|---|---|
+| A | 2.389 | **4,5 %** |
+| B | 1.681 | **15,3 %** |
+| C | 735 | **32,4 %** |
+| D | 1.195 | **60,8 %** |
+| Base inteira | 6.000 | 22,2 % |
+
+A inadimplência cresce de forma monotônica com a faixa, de 4,5 % a 60,8 %, uma separação de 13× entre a melhor e a pior faixa.
+
+> **Ressalva importante.** Estes 6.000 clientes também fazem parte da base de treino do modelo; a tabela acima é, portanto, uma medida *in-sample* e tende a ser otimista. A medida fora da amostra são as métricas da seção 6.2 (hold-out de 20 %). Em produção, o modelo pontuaria **novos solicitantes**, e essa tabela precisaria ser recalculada sobre clientes que ele nunca viu.
+
+---
+
+## 8. Requisitos do trabalho e evidências
+
+| Requisito | Como foi atendido | Evidência |
+|---|---|---|
+| **Agendamento** | `schedule="@daily"`; a primeira execução dispara sozinha ao subir a stack | Run `scheduled__2026-12-12` concluída em 16 s |
+| **Resiliência** | `retries=3`, backoff exponencial, callbacks de retry e falha | §9.2: evento `RETRY` às 12:59:12, sucesso às 12:59:34 |
+| **Idempotência** | UPSERT por chave composta em todas as tabelas; treino reaproveitado no MLflow | §9.3: 3.000 linhas antes e depois; registry segue com 2 versões |
+| **Modularidade** | DAG fina em `dags/`; regras de negócio em `src/` (um módulo por camada) | 10 testes unitários cobrindo política, Silver, features e particionamento |
+| **Persistência** | Postgres (Medalhão + auditoria) e MLflow (métricas, artefatos, Registry) | Volumes `pgdata` e `mlflow-artifacts` |
+| **Observabilidade** | UI do Airflow, UI do MLflow e `gold.pipeline_audit_log` | 22 eventos registrados (21 `SUCCESS`, 1 `RETRY`) |
+| **Docker** | Tudo sobe com `docker compose up --build`; não é preciso `.env` | Stack saudável em ≈ 25 s |
+
+---
+
+## 9. Experimentos de validação
+
+Todos foram feitos sobre um ambiente recém-criado (`docker compose down -v` e `up -d`).
+
+### 9.1 Execução inicial (agendada)
+
+A DAG disparou sozinha para `2026-12-12` (lote 2, 3.000 clientes) e concluiu as 6 tarefas em 16 s, registrando a versão 1 do modelo.
+
+### 9.2 Incrementalidade e resiliência
+
+Disparo manual para `2026-12-13` com `simulate_transient_failure = true`:
+
+| Hora | Tarefa | Status | Tentativa | Linhas |
+|---|---|---|---|---|
+| 12:59:12 | `ingest_bronze` | **RETRY** | 1 | — |
+| 12:59:34 | `ingest_bronze` | SUCCESS | 2 | 3.000 |
+| 12:59:35 | `transform_silver` | SUCCESS | 1 | 3.000 |
+| 12:59:36 | `build_features` | SUCCESS | 1 | 3.000 |
+| 12:59:43 | `train_models` | SUCCESS | 1 | **6.000** |
+| 12:59:45 | `score_and_offer` | SUCCESS | 1 | 3.000 |
+| 12:59:46 | `validate_outputs` | SUCCESS | 1 | 3.000 |
+
+A tarefa falhou, esperou ≈ 22 s e se recuperou sozinha. O treino passou de 3.000 para 6.000 clientes (acumulado) e o MLflow ganhou a versão 2, que virou `@champion`.
+
+### 9.3 Idempotência
+
+Reexecução de `2026-12-12` (uma data **anterior** ao campeão atual, ou seja, um backfill):
+
+| | Antes | Depois |
+|---|---|---|
+| `gold.credit_offers` de 12-12 | 3.000 linhas · 3.000 clientes únicos | 3.000 linhas · 3.000 clientes únicos |
+| `updated_at` das ofertas de 12-12 | 12:58:29 | 13:00:57 (reprocessado) |
+| Runs no MLflow | 6 | 6 |
+| Versões no Registry | 2 (v1, v2) | 2 (v1, v2) |
+| `@champion` | v2 | v2 (não foi rebaixado) |
+
+Nos logs, a tarefa `train_models` registrou: *"Treino já existente para ds=2026-12-12 (3000 clientes): versão 1 reaproveitada."*
+
+### 9.4 Defeitos encontrados na validação e corrigidos
+
+A primeira rodada de testes expôs dois problemas que os testes unitários não pegavam. Ambos foram corrigidos antes das medições acima.
+
+| # | Problema | Causa | Correção |
+|---|---|---|---|
+| 1 | Reexecutar um dia criava novas runs e novas versões no Registry (v3, v4). Pior: o reprocesso, treinado com apenas 3.000 clientes, **tomou o `@champion`** do modelo treinado com 6.000. | O UPSERT cobria só o Postgres. O MLflow é *append-only* e a regra de promoção comparava AUCs de amostras diferentes. | Treino idempotente por `(training_reference_date, training_rows)` e proteção contra backfill na promoção. |
+| 2 | `updated_at` não mudava ao reprocessar, apesar de o dado ser regravado. | O `ON CONFLICT DO UPDATE` só atualizava as colunas presentes no DataFrame. | O UPSERT passou a definir `updated_at = now()` nas tabelas que têm essa coluna. |
+
+---
+
+## 10. Decisões técnicas
+
+| Decisão | Alternativa descartada | Justificativa |
+|---|---|---|
+| **Airflow** | Prefect | O problema é **batch agendado** com reprocessamento por data (`ds`), caso de uso central do Airflow. A UI de grid/Gantt ajuda a demonstrar retries e reexecuções. |
+| **`LocalExecutor`** | Celery / Kubernetes | Dá paralelismo real sem Redis ou workers extras. A escala do projeto não justifica mais infraestrutura. |
+| **UPSERT por chave composta** | `APPEND` ou `TRUNCATE` | `APPEND` duplicaria dados; `TRUNCATE` apagaria o histórico das outras datas. |
+| **Treino idempotente no MLflow** | Criar uma run a cada execução | Evita poluir o Registry com versões idênticas e mantém a rastreabilidade (uma versão = uma data + uma base). |
+| **Sem `class_weight="balanced"`** | Balanceamento de classes | Distorce `predict_proba` e quebra os limiares da política (0,12 / 0,22 / 0,35). Preservar a calibração importa mais que o recall em 0,5. |
+| **Faixas de PD em vez de limiar único** | Classificador binário a 0,5 | Permite graduar limite e taxa por risco, como um banco real. |
+| **`mlflow-skinny` no Airflow, `mlflow` completo no servidor** | `mlflow` completo nos dois | O cliente leve evita conflitos de dependência com o Airflow; o servidor precisa do pacote completo. |
+| **CSV versionado no repositório** | Download em tempo de execução | Reprodutibilidade offline para o avaliador. |
+| **Portas 5001 e 5433 no host** | 5000 e 5432 | Evitam conflito com o AirPlay Receiver (macOS) e com um Postgres local. |
+
+---
+
+## 11. Limitações e trabalhos futuros
+
+1. **Treino e score sobre os mesmos clientes.** O pipeline pontua clientes que também estão na base de treino. Em produção, o score seria de novos solicitantes, e a avaliação deveria usar validação temporal (*out-of-time*).
+2. **Chegada de dados simulada.** O dataset é estático (2005, Taiwan); os "lotes diários" são partições dele, não dados novos de verdade. Os valores são NT\$, e o relatório os exibe como números sem conversão cambial.
+3. **Política de crédito didática.** Faixas, multiplicadores e taxas são ilustrativos, sem custo de capital, perda esperada nem regulação (por exemplo, explicabilidade de decisão).
+4. **Sem monitoramento de *drift*.** Um próximo passo natural é detectar mudança na distribuição dos dados e disparar retreino (tema 4.4 do enunciado).
+5. **Atributo sensível.** `sex`, `education` e `marriage` entram no modelo. Em um contexto real de crédito isso exigiria uma análise de viés e justiça, e provavelmente a remoção desses atributos.
+6. **Segredos.** As senhas padrão (`credit`/`admin`) servem para demonstração; em produção iriam para um *secrets backend*.
+
+---
+
+## 12. Como reproduzir
+
+```bash
+git clone https://github.com/adelazarini/worklow-final.git
+cd worklow-final
+docker compose up --build        # não precisa de .env
+```
+
+| Serviço | Endereço |
+|---|---|
+| Airflow | <http://localhost:8080> (`admin` / `admin`) |
+| MLflow | <http://localhost:5001> |
+| Postgres | `localhost:5433` (`credit` / `credit` · banco `credit`) |
+
+A DAG dispara sozinha ao subir. Para testes: `docker compose exec airflow-scheduler python -m unittest discover -s tests -v`. Para recomeçar do zero: `docker compose down -v`.
+
+---
+
+## Apêndice A — Consultas para reproduzir as evidências
+
+```bash
+# Contagem por data (idempotência)
+docker compose exec postgres psql -U credit -d credit -c \
+ "SELECT reference_date, COUNT(*) AS linhas, COUNT(DISTINCT customer_id) AS unicos, MAX(updated_at) FROM gold.credit_offers GROUP BY 1 ORDER BY 1;"
+
+# Resumo por lote
+docker compose exec postgres psql -U credit -d credit -c "SELECT * FROM gold.offer_batch_summary ORDER BY 1;"
+
+# Trilha de auditoria (retry)
+docker compose exec postgres psql -U credit -d credit -c \
+ "SELECT reference_date, task_id, status, try_number, rows_affected, logged_at FROM gold.pipeline_audit_log ORDER BY id;"
+
+# Separação de risco observada
+docker compose exec postgres psql -U credit -d credit -c \
+ "SELECT o.risk_band, COUNT(*) AS clientes, ROUND(AVG(f.default_payment_next_month)::numeric,4) AS inadimplencia FROM gold.credit_offers o JOIN gold.customer_features f USING (customer_id, reference_date) GROUP BY 1 ORDER BY 1;"
+```
+
+Disparo com falha simulada (CLI equivalente ao botão da UI):
+
+```bash
+docker compose exec airflow-scheduler airflow dags trigger \
+  -e "2026-12-13T03:00:00+00:00" -c '{"simulate_transient_failure": true}' credit_offer_pipeline
+```

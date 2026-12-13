@@ -151,6 +151,22 @@ def _save_diagnostic_plots(
     plt.close(fig)
 
 
+def _find_existing_training(client: MlflowClient, reference_date: str, total_rows: int):
+    """Retorna a versão registrada para (reference_date, total_rows), se já existir.
+
+    É o que torna o treino idempotente: reexecutar o mesmo dia, com a mesma base,
+    não cria novas runs nem novas versões no Model Registry.
+    """
+    for mv in client.search_model_versions(f"name='{REGISTERED_MODEL_NAME}'"):
+        tags = mv.tags or {}
+        if (
+            tags.get("training_reference_date") == reference_date
+            and tags.get("training_rows") == str(total_rows)
+        ):
+            return mv
+    return None
+
+
 def _promote_champion_if_eligible(
     client: MlflowClient,
     best_run: dict,
@@ -159,9 +175,16 @@ def _promote_champion_if_eligible(
 ) -> dict:
     model_uri = f"runs:/{best_run['run_id']}/model"
     mv = mlflow.register_model(model_uri=model_uri, name=REGISTERED_MODEL_NAME)
+    client.set_model_version_tag(
+        REGISTERED_MODEL_NAME, mv.version, "training_reference_date", reference_date
+    )
+    client.set_model_version_tag(
+        REGISTERED_MODEL_NAME, mv.version, "training_rows", str(total_rows)
+    )
 
     prev_auc: float | None = None
     prev_rows = 0
+    champ_reference_date: str | None = None
     try:
         current_champ = client.get_model_version_by_alias(
             REGISTERED_MODEL_NAME, CHAMPION_ALIAS
@@ -169,14 +192,22 @@ def _promote_champion_if_eligible(
         champ_run = client.get_run(current_champ.run_id)
         prev_auc = champ_run.data.metrics.get("roc_auc")
         prev_rows = int(champ_run.data.params.get("total_rows", 0))
+        champ_reference_date = champ_run.data.params.get("reference_date")
     except Exception:
         current_champ = None
 
-    should_promote = (
-        current_champ is None
-        or prev_auc is None
-        or best_run["metrics"]["roc_auc"] >= prev_auc
-        or total_rows > prev_rows
+    # Um backfill (data anterior à do campeão atual) nunca derruba o campeão:
+    # ele foi treinado com menos dados e validado em outra amostra.
+    is_backfill = (
+        champ_reference_date is not None and reference_date < champ_reference_date
+    )
+    should_promote = current_champ is None or (
+        not is_backfill
+        and (
+            prev_auc is None
+            or best_run["metrics"]["roc_auc"] >= prev_auc
+            or total_rows > prev_rows
+        )
     )
 
     if should_promote:
@@ -204,6 +235,8 @@ def _promote_champion_if_eligible(
         "champion_version": str(active_version),
         "champion_run_id": active_run_id,
         "promoted_to_champion": promoted,
+        "skipped_backfill": bool(is_backfill and not promoted),
+        "idempotent_skip": False,
     }
 
 
@@ -246,6 +279,38 @@ def train_and_register_models(
     mlflow.set_tracking_uri(resolved_tracking_uri)
     mlflow.set_experiment(MLFLOW_EXPERIMENT_NAME)
     client = MlflowClient(tracking_uri=resolved_tracking_uri)
+
+    # Idempotência no MLflow: mesma data + mesma base de treino => reaproveita o resultado.
+    existing = _find_existing_training(client, reference_date, len(df))
+    if existing is not None:
+        existing_run = client.get_run(existing.run_id)
+        try:
+            champion = client.get_model_version_by_alias(
+                REGISTERED_MODEL_NAME, CHAMPION_ALIAS
+            )
+            champion_version, champion_run_id = str(champion.version), champion.run_id
+        except Exception:
+            champion_version, champion_run_id = str(existing.version), existing.run_id
+        log.info(
+            "Treino já existente para ds=%s (%d clientes): versão %s reaproveitada.",
+            reference_date,
+            len(df),
+            existing.version,
+        )
+        return {
+            "reference_date": reference_date,
+            "total_training_customers": len(df),
+            "best_model_name": existing_run.data.params.get("model_name"),
+            "best_run_id": existing.run_id,
+            "best_roc_auc": existing_run.data.metrics.get("roc_auc"),
+            "best_ks": existing_run.data.metrics.get("ks_statistic"),
+            "registered_version": str(existing.version),
+            "champion_version": champion_version,
+            "champion_run_id": champion_run_id,
+            "promoted_to_champion": False,
+            "skipped_backfill": False,
+            "idempotent_skip": True,
+        }
 
     results = []
     for model_name, (estimator, model_params) in _candidate_estimators().items():

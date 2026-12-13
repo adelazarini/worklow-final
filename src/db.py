@@ -5,7 +5,7 @@ import logging
 from typing import Iterable, Sequence
 
 import pandas as pd
-from sqlalchemy import MetaData, Table, create_engine, text
+from sqlalchemy import MetaData, Table, create_engine, func, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
 
@@ -73,8 +73,11 @@ def upsert_dataframe(
         for start in range(0, len(records), chunk_size):
             chunk = records[start : start + chunk_size]
             stmt = pg_insert(table).values(chunk)
-            if update_cols:
+            if update_cols or "updated_at" in table.columns:
                 update_mapping = {col: stmt.excluded[col] for col in update_cols}
+                # Reexecuções precisam deixar rastro de quando o registro foi reprocessado.
+                if "updated_at" in table.columns and "updated_at" not in df_cols:
+                    update_mapping["updated_at"] = func.now()
                 stmt = stmt.on_conflict_do_update(
                     index_elements=list(conflict_cols),
                     set_=update_mapping,
