@@ -2,7 +2,7 @@
 
 Projeto final da disciplina de **Orquestração de Workflow** (Pós-graduação — PUC Minas). O projeto implementa um pipeline completo de dados e Machine Learning em ambiente bancário para **avaliação de risco de inadimplência e geração automatizada de ofertas de crédito** (score de crédito, faixa de risco, limite sugerido e taxa de juros mensal).
 
-> **Autor:** André Luís da Silva Lazarini · **Repositório:** <https://github.com/adelazarini/worklow-final>
+> **Autor:** André Luís da Silva Lazarini · **Professor:** Reinaldo Carlos Mendes · **Repositório:** <https://github.com/adelazarini/worklow-final>
 >
 > **Pitch em Vídeo (5–10 min):** _[Inserir link do YouTube não listado / Google Drive após gravação]_
 >
