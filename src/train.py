@@ -1,6 +1,7 @@
 """Treinamento comparativo de modelos, rastreamento no MLflow e Model Registry."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import tempfile
 from pathlib import Path
@@ -151,8 +152,27 @@ def _save_diagnostic_plots(
     plt.close(fig)
 
 
-def _find_existing_training(client: MlflowClient, reference_date: str, total_rows: int):
-    """Retorna a versão registrada para (reference_date, total_rows), se já existir.
+def _compute_training_hash(df: pd.DataFrame) -> str:
+    """Calcula hash SHA-256 determinístico dos dados de treino."""
+    hash_cols = ["customer_id", "reference_date", *MODEL_FEATURES, TARGET_COLUMN]
+    ordered = df[hash_cols].copy()
+    ordered["reference_date"] = ordered["reference_date"].astype(str)
+    ordered = ordered.sort_values(["reference_date", "customer_id"]).reset_index(drop=True)
+    for col in NUMERIC_FEATURES:
+        ordered[col] = ordered[col].astype(float)
+    for col in ["customer_id", *CATEGORICAL_FEATURES, TARGET_COLUMN]:
+        ordered[col] = ordered[col].astype(int)
+    row_hashes = pd.util.hash_pandas_object(ordered, index=False).to_numpy()
+    return hashlib.sha256(row_hashes.tobytes()).hexdigest()[:16]
+
+
+def _find_existing_training(
+    client: MlflowClient,
+    reference_date: str,
+    total_rows: int,
+    data_hash: str | None = None,
+):
+    """Retorna a versão registrada para (reference_date, total_rows, data_hash), se já existir.
 
     É o que torna o treino idempotente: reexecutar o mesmo dia, com a mesma base,
     não cria novas runs nem novas versões no Model Registry.
@@ -160,10 +180,14 @@ def _find_existing_training(client: MlflowClient, reference_date: str, total_row
     for mv in client.search_model_versions(f"name='{REGISTERED_MODEL_NAME}'"):
         tags = mv.tags or {}
         if (
-            tags.get("training_reference_date") == reference_date
-            and tags.get("training_rows") == str(total_rows)
+            tags.get("training_reference_date") != reference_date
+            or tags.get("training_rows") != str(total_rows)
         ):
-            return mv
+            continue
+        tagged_hash = tags.get("training_data_hash")
+        if data_hash is not None and tagged_hash is not None and tagged_hash != data_hash:
+            continue
+        return mv
     return None
 
 
@@ -172,6 +196,7 @@ def _promote_champion_if_eligible(
     best_run: dict,
     reference_date: str,
     total_rows: int,
+    data_hash: str | None = None,
 ) -> dict:
     model_uri = f"runs:/{best_run['run_id']}/model"
     mv = mlflow.register_model(model_uri=model_uri, name=REGISTERED_MODEL_NAME)
@@ -181,6 +206,10 @@ def _promote_champion_if_eligible(
     client.set_model_version_tag(
         REGISTERED_MODEL_NAME, mv.version, "training_rows", str(total_rows)
     )
+    if data_hash is not None:
+        client.set_model_version_tag(
+            REGISTERED_MODEL_NAME, mv.version, "training_data_hash", data_hash
+        )
 
     prev_auc: float | None = None
     prev_rows = 0
@@ -280,8 +309,10 @@ def train_and_register_models(
     mlflow.set_experiment(MLFLOW_EXPERIMENT_NAME)
     client = MlflowClient(tracking_uri=resolved_tracking_uri)
 
-    # Idempotência no MLflow: mesma data + mesma base de treino => reaproveita o resultado.
-    existing = _find_existing_training(client, reference_date, len(df))
+    data_hash = _compute_training_hash(df)
+
+    # Idempotência no MLflow: mesma data + tamanho + hash dos dados => reaproveita o resultado.
+    existing = _find_existing_training(client, reference_date, len(df), data_hash=data_hash)
     if existing is not None:
         existing_run = client.get_run(existing.run_id)
         try:
@@ -304,6 +335,7 @@ def train_and_register_models(
             "best_run_id": existing.run_id,
             "best_roc_auc": existing_run.data.metrics.get("roc_auc"),
             "best_ks": existing_run.data.metrics.get("ks_statistic"),
+            "training_data_hash": data_hash,
             "registered_version": str(existing.version),
             "champion_version": champion_version,
             "champion_run_id": champion_run_id,
@@ -331,6 +363,7 @@ def train_and_register_models(
                     "model_name": model_name,
                     "reference_date": reference_date,
                     "total_rows": len(df),
+                    "training_data_hash": data_hash,
                     "train_rows": len(X_train),
                     "val_rows": len(X_val),
                     "positive_rate": round(float(y.mean()), 4),
@@ -366,11 +399,13 @@ def train_and_register_models(
         best_run=best,
         reference_date=reference_date,
         total_rows=len(df),
+        data_hash=data_hash,
     )
 
     return {
         "reference_date": reference_date,
         "total_training_customers": len(df),
+        "training_data_hash": data_hash,
         "best_model_name": best["model_name"],
         "best_run_id": best["run_id"],
         "best_roc_auc": best["metrics"]["roc_auc"],
