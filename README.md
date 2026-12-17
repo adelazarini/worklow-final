@@ -118,7 +118,7 @@ O modelo estima a **Probabilidade de Default (`pd_score`)**, convertida em um **
 | **Resiliência com backoff + `simulate_transient_failure`** | Apenas falha seca sem retry | Tasks configuradas com `retries=3`, `retry_delay=15s`, `retry_exponential_backoff=True`, `on_retry_callback` e `on_failure_callback` gravando auditoria em `gold.pipeline_audit_log`. O parâmetro `simulate_transient_failure` permite testar o retry em produção controlada ou demonstração. |
 | **Sem `class_weight="balanced"` nos classificadores** | Balanceamento sintético de pesos | Pesos artificiais distorcem `predict_proba` para perto de `0.50`, quebrando os limiares da política de crédito (`0.12`, `0.22`, `0.35`). Manter o prior natural preserva a calibração da PD (medida via `brier_score`), mantendo alta discriminação (`roc_auc` e `ks_statistic`). |
 | **Promoção condicional via alias `@champion` no MLflow** | Sobrescrever sempre ou usar estágio legado | O MLflow `2.x` padronizou **Model Aliases** (`@champion`). O pipeline compara `LogisticRegression`, `RandomForest` e `HistGradientBoosting`, registra o melhor da execução e só promove `@champion` se empatar/superar a AUC anterior ou treinar sobre base histórica ampliada. Um *backfill* (data anterior ao campeão) nunca o derruba. |
-| **Treino idempotente no MLflow** | Criar novas runs a cada reexecução | O MLflow é *append-only*: sem proteção, reprocessar um dia criaria versões idênticas no Registry. Cada versão guarda `training_reference_date` e `training_rows`; se já existe uma versão para a mesma data e a mesma base, o treino é reaproveitado. |
+| **Treino idempotente no MLflow** | Criar novas runs a cada reexecução | O MLflow é *append-only*: sem proteção, reprocessar um dia criaria versões idênticas no Registry. Cada versão guarda `training_reference_date`, `training_rows` e `training_data_hash`; se já existe uma versão para a mesma data, tamanho e hash dos dados, o treino é reaproveitado. |
 | **CSV versionado + `mlflow-skinny` no Airflow** | Download em runtime / `mlflow` completo no worker | Commitar o CSV CC BY 4.0 garante reprodutibilidade offline ao avaliador; usar `mlflow-skinny` no container do Airflow evita conflitos de dependências (`Flask`, `SQLAlchemy`, `numpy`) com o Airflow `2.10.5`. |
 
 ---
@@ -156,7 +156,7 @@ A DAG **`credit_offer_pipeline`** já inicia desbloqueada (`DAGS_ARE_PAUSED_AT_C
    ```
 2. Na UI do Airflow, limpe (**Clear**) a execução ou dispare novamente para a mesma `logical_date` (`ds`).
 3. Execute o mesmo SQL novamente: a quantidade de linhas para aquela `reference_date` permanece exatamente igual (**3.000**), com `updated_at` atualizado.
-4. No MLflow, o número de runs e de versões do modelo **não aumenta**: o treino é reaproveitado quando a mesma data é reprocessada com a mesma base (`training_reference_date` + `training_rows`). Um *backfill* de data anterior também **não derruba** o `@champion`.
+4. No MLflow, o número de runs e de versões do modelo **não aumenta**: o treino é reaproveitado quando a mesma data é reprocessada com a mesma base (`training_reference_date` + `training_rows` + `training_data_hash`). Um *backfill* de data anterior também **não derruba** o `@champion`.
 
 ### B. Testar Incrementalidade (novo lote diário)
 Na UI do Airflow, clique em **Trigger DAG w/ config** alterando a **Logical Date** para o dia seguinte (ou informando `{"batch_slot": 3}`):
@@ -209,7 +209,8 @@ docker compose exec airflow-scheduler python -m unittest discover -s tests -v
 │   └── scoring.py                 # Scoring com @champion e resumo executivo do lote
 ├── tests/
 │   ├── test_credit_policy.py      # Testes da política bancária de concessão
-│   └── test_pipeline_transforms.py# Testes de Silver, Features e particionamento
+│   ├── test_pipeline_transforms.py# Testes de Silver, Features e particionamento
+│   └── test_train_idempotency.py  # Testes de hash dos dados e idempotência no MLflow
 ├── docs/
 │   ├── APRESENTACAO.pdf           # Apresentação executiva (10 slides 16:9 em PDF)
 │   └── RELATORIO.md               # Relatório técnico com métricas e evidências

@@ -21,7 +21,7 @@ O projeto implementa, de ponta a ponta, o processo que um banco executa para **d
 | Separação entre faixas de risco | Inadimplência real de **4,5 % (faixa A)** a **58,9 % (faixa D)** |
 | Idempotência | Reexecutar um dia (2026-12-15) mantém 3.000 linhas/3.000 clientes únicos e **não cria nova versão de modelo** |
 | Resiliência | Falha simulada → retry automático (delay de 15 s) → sucesso na 2ª tentativa, tudo auditado |
-| Testes unitários | 10/10 passando |
+| Testes unitários | 13/13 passando |
 
 ---
 
@@ -172,7 +172,7 @@ O Registry guarda cada modelo registrado como uma versão, e o alias `@champion`
 - Sem campeão ainda: o melhor da execução é promovido.
 - **Backfill** (data anterior à do campeão atual): **nunca** derruba o campeão, pois foi treinado com menos dados.
 - Execução nova: promove se o AUC não piorar ou se a base de treino cresceu.
-- Cada versão guarda as tags `training_reference_date` e `training_rows`, que identificam de qual execução ela veio.
+- Cada versão guarda as tags `training_reference_date`, `training_rows` e `training_data_hash`, que identificam exatamente de qual base ela veio.
 
 ---
 
@@ -226,7 +226,7 @@ A inadimplência cresce de forma monotônica com a faixa, de 4,5 % a 58,9 %, uma
 | **Agendamento** | `schedule="@daily"`; a primeira execução dispara sozinha ao subir a stack | Run `scheduled__2026-12-15` concluída em ≈ 17 s |
 | **Resiliência** | `retries=3`, backoff exponencial, callbacks de retry e falha | §9.2: evento `RETRY` às 11:39:21 UTC, sucesso às 11:39:50 UTC |
 | **Idempotência** | UPSERT por chave composta em todas as tabelas; treino reaproveitado no MLflow | §9.3: 3.000 linhas antes e depois; registry segue com 2 versões |
-| **Modularidade** | DAG fina em `dags/`; regras de negócio em `src/` (um módulo por camada) | 10 testes unitários cobrindo política, Silver, features e particionamento |
+| **Modularidade** | DAG fina em `dags/`; regras de negócio em `src/` (um módulo por camada) | 13 testes unitários cobrindo política, Silver, features, particionamento e hash de treino |
 | **Persistência** | Postgres (Medalhão + auditoria) e MLflow (métricas, artefatos, Registry) | Volumes `pgdata` e `mlflow-artifacts` |
 | **Observabilidade** | UI do Airflow, UI do MLflow e `gold.pipeline_audit_log` | Trilha completa de eventos `SUCCESS` e `RETRY` registrados em Postgres |
 | **Docker** | Tudo sobe com `docker compose up --build`; não é preciso `.env` | Stack saudável em ≈ 25 s |
@@ -277,7 +277,7 @@ A primeira rodada de testes expôs dois problemas que os testes unitários não 
 
 | # | Problema | Causa | Correção |
 |---|---|---|---|
-| 1 | Reexecutar um dia criava novas runs e novas versões no Registry (v3, v4). Pior: o reprocesso, treinado com apenas 3.000 clientes, **tomou o `@champion`** do modelo treinado com 6.000. | O UPSERT cobria só o Postgres. O MLflow é *append-only* e a regra de promoção comparava AUCs de amostras diferentes. | Treino idempotente por `(training_reference_date, training_rows)` e proteção contra backfill na promoção. |
+| 1 | Reexecutar um dia criava novas runs e novas versões no Registry (v3, v4). Pior: o reprocesso, treinado com apenas 3.000 clientes, **tomou o `@champion`** do modelo treinado com 6.000. | O UPSERT cobria só o Postgres. O MLflow é *append-only* e a regra de promoção comparava AUCs de amostras diferentes. | Treino idempotente por `(training_reference_date, training_rows, training_data_hash)` e proteção contra backfill na promoção. |
 | 2 | `updated_at` não mudava ao reprocessar, apesar de o dado ser regravado. | O `ON CONFLICT DO UPDATE` só atualizava as colunas presentes no DataFrame. | O UPSERT passou a definir `updated_at = now()` nas tabelas que têm essa coluna. |
 
 ---
