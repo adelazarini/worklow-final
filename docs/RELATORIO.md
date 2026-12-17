@@ -16,11 +16,11 @@ O projeto implementa, de ponta a ponta, o processo que um banco executa para **d
 | Indicador | Resultado |
 |---|---|
 | Base | 30.000 clientes (UCI), em 10 lotes de 3.000 |
-| Tempo de uma execução completa | ≈ 16 s (lote de 3.000 clientes) |
-| Melhor modelo (execução com 6.000 clientes) | Random Forest — AUC 0,774 · KS 0,411 (validação hold-out de 20 %) |
-| Separação entre faixas de risco | Inadimplência real de **4,5 % (faixa A)** a **60,8 % (faixa D)** |
-| Idempotência | Reexecutar um dia mantém 3.000 linhas/3.000 clientes únicos e **não cria nova versão de modelo** |
-| Resiliência | Falha simulada → retry automático em ≈ 22 s → sucesso na 2ª tentativa, tudo auditado |
+| Tempo de uma execução completa | ≈ 17 s (lote de 3.000 clientes) |
+| Melhor modelo (execução com 6.000 clientes) | Random Forest — AUC 0,769 · KS 0,441 · Brier 0,135 (validação hold-out de 20 %); com 3.000 clientes venceu Regressão Logística (AUC 0,729) |
+| Separação entre faixas de risco | Inadimplência real de **4,5 % (faixa A)** a **58,9 % (faixa D)** |
+| Idempotência | Reexecutar um dia (2026-12-15) mantém 3.000 linhas/3.000 clientes únicos e **não cria nova versão de modelo** |
+| Resiliência | Falha simulada → retry automático (delay de 15 s) → sucesso na 2ª tentativa, tudo auditado |
 | Testes unitários | 10/10 passando |
 
 ---
@@ -52,9 +52,9 @@ Em 6.000 clientes processados (2 lotes), a camada Silver encontrou e tratou:
 
 | Anomalia | Ocorrências | Tratamento |
 |---|---|---|
-| `education` fora do domínio documentado (0, 5, 6) | 66 | Normalizado para `4` (outros) e anotado em `data_quality_notes` |
-| `marriage = 0` (não documentado) | 10 | Normalizado para `3` (outros) |
-| Fatura do mês corrente negativa (saldo credor) | 117 | Mantida; tratada como uso de limite = 0 nas features |
+| `education` fora do domínio documentado (0, 5, 6) | 69 | Normalizado para `4` (outros) e anotado em `data_quality_notes` |
+| `marriage = 0` (não documentado) | 16 | Normalizado para `3` (outros) |
+| Fatura negativa (saldo credor) | 129 no mês 1 (388 em qualquer dos 6 meses) | Mantida; tratada como uso de limite = 0 nas features |
 | Duplicidade, idade < 18 ou limite ≤ 0 | 0 nesta base | Regras existem e são cobertas por teste unitário |
 
 ---
@@ -154,16 +154,16 @@ A cada execução, o pipeline treina as três famílias sobre **todos os cliente
 
 | Execução | Modelo | Clientes | AUC | PR-AUC | KS | Brier |
 |---|---|---|---|---|---|---|
-| 2026-12-12 | Regressão Logística | 3.000 | 0,766 | 0,525 | 0,428 | 0,138 |
-| 2026-12-12 | **Random Forest** | 3.000 | **0,785** | 0,560 | 0,433 | **0,136** |
-| 2026-12-12 | Gradient Boosting | 3.000 | 0,764 | 0,498 | 0,419 | 0,147 |
-| 2026-12-13 | Regressão Logística | 6.000 | 0,763 | 0,516 | 0,418 | 0,141 |
-| 2026-12-13 | **Random Forest** | 6.000 | **0,774** | 0,544 | 0,411 | **0,138** |
-| 2026-12-13 | Gradient Boosting | 6.000 | 0,757 | 0,520 | 0,394 | 0,142 |
+| 2026-12-15 | **Regressão Logística (v1 ★)** | 3.000 | **0,729** | 0,445 | 0,386 | 0,152 |
+| 2026-12-15 | Gradient Boosting | 3.000 | 0,722 | **0,468** | 0,364 | 0,150 |
+| 2026-12-15 | Random Forest | 3.000 | 0,714 | 0,454 | **0,420** | **0,149** |
+| 2026-12-16 | **Random Forest (v2 ★)** | 6.000 | **0,769** | **0,551** | 0,441 | **0,135** |
+| 2026-12-16 | Regressão Logística | 6.000 | 0,766 | 0,523 | **0,444** | 0,137 |
+| 2026-12-16 | Gradient Boosting | 6.000 | 0,762 | 0,541 | 0,430 | 0,138 |
 
-Todas as métricas foram medidas no conjunto de validação (20 %), que o modelo não viu no treino. O Random Forest vence em AUC nas duas execuções. Um AUC próximo de 0,78 é o patamar típico deste dataset público.
+Todas as métricas foram medidas no conjunto de validação (20 %), que o modelo não viu no treino. Na primeira execução com 3.000 clientes, a Regressão Logística lidera em AUC (0,729); quando a base dobra para 6.000 clientes, o Random Forest sobe para AUC 0,769 e KS 0,441 e assume o posto de `@champion`. Esse patamar (~0,77) é o esperado para este dataset público.
 
-> **Leitura honesta dos números.** Com o limiar padrão de 0,5, o *recall* fica entre 0,27 e 0,38: o modelo deixa passar muitos inadimplentes se for usado como classificador binário. Por isso o pipeline **não usa 0,5**. Ele usa a probabilidade (PD) diretamente, em faixas de risco, o que torna a **calibração** (Brier) tão importante quanto a discriminação (AUC/KS).
+> **Leitura honesta dos números.** Com o limiar padrão de 0,5, o *recall* fica entre 0,31 e 0,40: o modelo deixa passar muitos inadimplentes se for usado como classificador binário. Por isso o pipeline **não usa 0,5**. Ele usa a probabilidade (PD) diretamente, em faixas de risco, o que torna a **calibração** (Brier) tão importante quanto a discriminação (AUC/KS).
 
 ### 6.3 Governança do modelo (`@champion`)
 
@@ -190,16 +190,16 @@ A probabilidade de inadimplência (`pd_score`) vira um **score de 0 a 1000** (`(
 
 Limites são arredondados a múltiplos de 100, com piso de 5.000 e teto de 1.500.000.
 
-### 7.1 Resultado do lote de 2026-12-13 (3.000 clientes)
+### 7.1 Resultado do lote de 2026-12-16 (3.000 clientes)
 
 | Faixa | Decisão | Clientes | PD média | Score médio | Taxa | Limite médio aprovado |
 |---|---|---|---|---|---|---|
-| A | Aprovado | 1.209 | 0,073 | 927 | 1,99 % | 289.720 |
-| B | Aprovado | 851 | 0,163 | 837 | 2,99 % | 172.807 |
-| C | Aprovado com restrição | 361 | 0,275 | 725 | 4,49 % | 90.274 |
-| D | Recusado | 579 | 0,554 | 446 | — | 0 |
+| A | Aprovado | 1.191 | 0,077 | 923 | 1,99 % | 310.286 |
+| B | Aprovado | 909 | 0,163 | 837 | 2,99 % | 144.343 |
+| C | Aprovado com restrição | 263 | 0,266 | 734 | 4,49 % | 86.875 |
+| D | Recusado | 637 | 0,564 | 436 | — | 0 |
 
-Taxa de aprovação do lote: **80,7 %** (2.060 aprovados + 361 com restrição, de 3.000). Limite total atual NT\$ 507,1 mi → aprovado NT\$ 529,9 mi (valores do dataset original, em dólares taiwaneses novos).
+Taxa de aprovação do lote: **78,8 %** (2.100 aprovados + 263 com restrição, de 3.000). Limite total atual NT\$ 503,6 mi → aprovado NT\$ 523,6 mi (+4,0 %, valores do dataset original em dólares taiwaneses novos).
 
 ### 7.2 A política separa bem o risco?
 
@@ -207,13 +207,13 @@ Cruzando a faixa atribuída com a inadimplência que de fato ocorreu (6.000 clie
 
 | Faixa | Clientes | Inadimplência observada |
 |---|---|---|
-| A | 2.389 | **4,5 %** |
-| B | 1.681 | **15,3 %** |
-| C | 735 | **32,4 %** |
-| D | 1.195 | **60,8 %** |
-| Base inteira | 6.000 | 22,2 % |
+| A | 2.343 | **4,5 %** |
+| B | 1.873 | **15,9 %** |
+| C | 553 | **34,2 %** |
+| D | 1.231 | **58,9 %** |
+| Base inteira | 6.000 | 22,0 % |
 
-A inadimplência cresce de forma monotônica com a faixa, de 4,5 % a 60,8 %, uma separação de 13× entre a melhor e a pior faixa.
+A inadimplência cresce de forma monotônica com a faixa, de 4,5 % a 58,9 %, uma separação de ~13× entre a melhor e a pior faixa.
 
 > **Ressalva importante.** Estes 6.000 clientes também fazem parte da base de treino do modelo; a tabela acima é, portanto, uma medida *in-sample* e tende a ser otimista. A medida fora da amostra são as métricas da seção 6.2 (hold-out de 20 %). Em produção, o modelo pontuaria **novos solicitantes**, e essa tabela precisaria ser recalculada sobre clientes que ele nunca viu.
 
@@ -223,12 +223,12 @@ A inadimplência cresce de forma monotônica com a faixa, de 4,5 % a 60,8 %, uma
 
 | Requisito | Como foi atendido | Evidência |
 |---|---|---|
-| **Agendamento** | `schedule="@daily"`; a primeira execução dispara sozinha ao subir a stack | Run `scheduled__2026-12-12` concluída em 16 s |
-| **Resiliência** | `retries=3`, backoff exponencial, callbacks de retry e falha | §9.2: evento `RETRY` às 12:59:12, sucesso às 12:59:34 |
+| **Agendamento** | `schedule="@daily"`; a primeira execução dispara sozinha ao subir a stack | Run `scheduled__2026-12-15` concluída em ≈ 17 s |
+| **Resiliência** | `retries=3`, backoff exponencial, callbacks de retry e falha | §9.2: evento `RETRY` às 11:39:21 UTC, sucesso às 11:39:50 UTC |
 | **Idempotência** | UPSERT por chave composta em todas as tabelas; treino reaproveitado no MLflow | §9.3: 3.000 linhas antes e depois; registry segue com 2 versões |
 | **Modularidade** | DAG fina em `dags/`; regras de negócio em `src/` (um módulo por camada) | 10 testes unitários cobrindo política, Silver, features e particionamento |
 | **Persistência** | Postgres (Medalhão + auditoria) e MLflow (métricas, artefatos, Registry) | Volumes `pgdata` e `mlflow-artifacts` |
-| **Observabilidade** | UI do Airflow, UI do MLflow e `gold.pipeline_audit_log` | 22 eventos registrados (21 `SUCCESS`, 1 `RETRY`) |
+| **Observabilidade** | UI do Airflow, UI do MLflow e `gold.pipeline_audit_log` | Trilha completa de eventos `SUCCESS` e `RETRY` registrados em Postgres |
 | **Docker** | Tudo sobe com `docker compose up --build`; não é preciso `.env` | Stack saudável em ≈ 25 s |
 
 ---
@@ -239,37 +239,37 @@ Todos foram feitos sobre um ambiente recém-criado (`docker compose down -v` e `
 
 ### 9.1 Execução inicial (agendada)
 
-A DAG disparou sozinha para `2026-12-12` (lote 2, 3.000 clientes) e concluiu as 6 tarefas em 16 s, registrando a versão 1 do modelo.
+A DAG disparou sozinha para `2026-12-15` (lote 5, 3.000 clientes) e concluiu as 6 tarefas em ≈ 17 s, registrando a versão 1 do modelo (Regressão Logística, AUC 0,729).
 
 ### 9.2 Incrementalidade e resiliência
 
-Disparo manual para `2026-12-13` com `simulate_transient_failure = true`:
+Disparo manual para `2026-12-16` (lote 6) com `simulate_transient_failure = true`:
 
-| Hora | Tarefa | Status | Tentativa | Linhas |
+| Hora (UTC) | Tarefa | Status | Tentativa | Linhas |
 |---|---|---|---|---|
-| 12:59:12 | `ingest_bronze` | **RETRY** | 1 | — |
-| 12:59:34 | `ingest_bronze` | SUCCESS | 2 | 3.000 |
-| 12:59:35 | `transform_silver` | SUCCESS | 1 | 3.000 |
-| 12:59:36 | `build_features` | SUCCESS | 1 | 3.000 |
-| 12:59:43 | `train_models` | SUCCESS | 1 | **6.000** |
-| 12:59:45 | `score_and_offer` | SUCCESS | 1 | 3.000 |
-| 12:59:46 | `validate_outputs` | SUCCESS | 1 | 3.000 |
+| 11:39:21 | `ingest_bronze` | **RETRY** | 1 | — |
+| 11:39:50 | `ingest_bronze` | SUCCESS | 2 | 3.000 |
+| 11:39:51 | `transform_silver` | SUCCESS | 1 | 3.000 |
+| 11:39:53 | `build_features` | SUCCESS | 1 | 3.000 |
+| 11:40:01 | `train_models` | SUCCESS | 1 | **6.000** |
+| 11:40:03 | `score_and_offer` | SUCCESS | 1 | 3.000 |
+| 11:40:04 | `validate_outputs` | SUCCESS | 1 | 3.000 |
 
-A tarefa falhou, esperou ≈ 22 s e se recuperou sozinha. O treino passou de 3.000 para 6.000 clientes (acumulado) e o MLflow ganhou a versão 2, que virou `@champion`.
+A tarefa falhou, esperou o delay de retry (≈ 29 s com escalonamento) e se recuperou sozinha. O treino passou de 3.000 para 6.000 clientes (acumulado) e o MLflow ganhou a versão 2 (Random Forest, AUC 0,769), que assumiu o `@champion`.
 
 ### 9.3 Idempotência
 
-Reexecução de `2026-12-12` (uma data **anterior** ao campeão atual, ou seja, um backfill):
+Reexecução de `2026-12-15` (uma data **anterior** ao campeão atual, ou seja, um backfill — revalidada inclusive em 2026-12-17 com `simulate_transient_failure = true`):
 
 | | Antes | Depois |
 |---|---|---|
-| `gold.credit_offers` de 12-12 | 3.000 linhas · 3.000 clientes únicos | 3.000 linhas · 3.000 clientes únicos |
-| `updated_at` das ofertas de 12-12 | 12:58:29 | 13:00:57 (reprocessado) |
+| `gold.credit_offers` de 12-15 | 3.000 linhas · 3.000 clientes únicos | 3.000 linhas · 3.000 clientes únicos |
+| `updated_at` das ofertas de 12-15 | 11:36:29 UTC (execução inicial) | Atualizado a cada reprocesso (11:42:32 → 14:35:56 UTC) |
 | Runs no MLflow | 6 | 6 |
 | Versões no Registry | 2 (v1, v2) | 2 (v1, v2) |
 | `@champion` | v2 | v2 (não foi rebaixado) |
 
-Nos logs, a tarefa `train_models` registrou: *"Treino já existente para ds=2026-12-12 (3000 clientes): versão 1 reaproveitada."*
+Nos logs, a tarefa `train_models` registrou: *"Treino já existente para ds=2026-12-15 (3000 clientes): versão 1 reaproveitada."*
 
 ### 9.4 Defeitos encontrados na validação e corrigidos
 
@@ -350,5 +350,5 @@ Disparo com falha simulada (CLI equivalente ao botão da UI):
 
 ```bash
 docker compose exec airflow-scheduler airflow dags trigger \
-  -e "2026-12-13T03:00:00+00:00" -c '{"simulate_transient_failure": true}' credit_offer_pipeline
+  -e "2026-12-16T03:00:00+00:00" -c '{"simulate_transient_failure": true}' credit_offer_pipeline
 ```

@@ -182,6 +182,10 @@ docker compose exec postgres psql -U credit -d credit -c \
   "SELECT * FROM gold.v_offer_distribution;"
 ```
 
+> **Resultados da execução de referência (`2026-12-15` e `2026-12-16`, mesmos números do [Relatório](docs/RELATORIO.md) e dos [Slides](docs/APRESENTACAO.pdf)):**
+> - **Modelos (MLflow):** com `3.000` clientes (`15/12`), venceu `logistic_regression` (`v1`, AUC `0,729`, KS `0,386`); com `6.000` clientes (`16/12`), venceu `random_forest` (`v2 @champion`, AUC `0,769`, KS `0,441`, Brier `0,135`).
+> - **Política (`16/12`):** `78,8%` de aprovação (`2.100` aprovados + `263` com restrição), score médio `777,0` e inadimplência real observada nos `6.000` clientes crescendo de `4,5%` (Faixa A) até `58,9%` (Faixa D).
+
 ### E. Executar Testes Unitários
 ```bash
 docker compose exec airflow-scheduler python -m unittest discover -s tests -v
