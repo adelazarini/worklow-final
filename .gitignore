@@ -7,3 +7,7 @@ data/*
 !data/.gitkeep
 !data/raw/
 !data/raw/**
+# roteiro pessoal de gravação (mantido apenas localmente)
+docs/ROTEIRO_VIDEO_E_SLIDES.md
+# vídeo de pitch (arquivo grande, enviado via YouTube/Drive)
+*.mp4
