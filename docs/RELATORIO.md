@@ -3,7 +3,7 @@
 **Curso / Disciplina:** Pós-graduação PUC Minas · Orquestração de Workflow — Projeto Final
 **Stack:** Apache Airflow 2.10.5 · MLflow 2.17.2 · PostgreSQL 16 · scikit-learn 1.5.2 · Docker Compose
 **Autor:** André Luís da Silva Lazarini · **Professor:** Reinaldo Carlos Mendes
-**Repositório:** <https://github.com/adelazarini/worklow-final> · **Vídeo:** _[link do pitch]_
+**Repositório:** <https://github.com/adelazarini/worklow-final> · **Vídeo:** <https://youtu.be/HfwsBKW908I> · **Artigo:** [`docs/ARTIGO.pdf`](ARTIGO.pdf)
 
 > Todos os números deste relatório foram obtidos executando o pipeline a partir do zero (`docker compose down -v` → `up`) e consultando o Postgres e o MLflow. Os comandos para reproduzi-los estão no [Apêndice A](#apêndice-a--consultas-para-reproduzir-as-evidências).
 
