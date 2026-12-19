@@ -8,8 +8,31 @@ from datetime import timedelta
 import pendulum
 from airflow.decorators import dag, task
 from airflow.models.param import Param
+from airflow.utils.task_group import TaskGroup
 
 log = logging.getLogger(__name__)
+
+
+def _resolve_credit_db_uri() -> str | None:
+    """Resolve URI do banco credit via Airflow Connection, com fallback em CREDIT_DB_URI."""
+    try:
+        from airflow.hooks.base import BaseHook
+        from sqlalchemy.engine import URL
+
+        conn = BaseHook.get_connection("credit_db")
+        if not conn.host:
+            return None
+        return URL.create(
+            drivername="postgresql+psycopg2",
+            username=conn.login,
+            password=conn.password,
+            host=conn.host,
+            port=conn.port or 5432,
+            database=conn.schema,
+        ).render_as_string(hide_password=False)
+    except Exception as exc:
+        log.debug("Connection 'credit_db' indisponível (%s); usando CREDIT_DB_URI.", exc)
+        return None
 
 
 def _safe_audit(
@@ -26,7 +49,7 @@ def _safe_audit(
         ti = context["task_instance"]
         resolved_date = reference_date or context.get("ds")
         log_audit_event(
-            get_engine(),
+            get_engine(_resolve_credit_db_uri()),
             dag_id=ti.dag_id,
             run_id=str(context.get("run_id", "")),
             reference_date=resolved_date,
@@ -116,6 +139,7 @@ def credit_offer_pipeline():
             override_slot=params.get("batch_slot"),
             simulate_transient_failure=bool(params.get("simulate_transient_failure", False)),
             try_number=ti.try_number,
+            db_uri=_resolve_credit_db_uri(),
         )
         _safe_audit(
             context,
@@ -131,7 +155,7 @@ def credit_offer_pipeline():
         """Limpa, normaliza categorias inválidas, tipa e deduplica para silver.credit_applications."""
         from src.silver import transform_silver as run_silver
 
-        result = run_silver(reference_date=ds)
+        result = run_silver(reference_date=ds, db_uri=_resolve_credit_db_uri())
         _safe_audit(
             context,
             status="SUCCESS",
@@ -146,7 +170,7 @@ def credit_offer_pipeline():
         """Calcula features comportamentais de crédito em gold.customer_features."""
         from src.features import build_features as run_features
 
-        result = run_features(reference_date=ds)
+        result = run_features(reference_date=ds, db_uri=_resolve_credit_db_uri())
         _safe_audit(
             context,
             status="SUCCESS",
@@ -161,7 +185,7 @@ def credit_offer_pipeline():
         """Treina 3 modelos no MLflow, compara métricas e atualiza o alias @champion."""
         from src.train import train_and_register_models
 
-        result = train_and_register_models(reference_date=ds)
+        result = train_and_register_models(reference_date=ds, db_uri=_resolve_credit_db_uri())
         _safe_audit(
             context,
             status="SUCCESS",
@@ -176,7 +200,7 @@ def credit_offer_pipeline():
         """Carrega modelo @champion, gera score/ofertas e grava em gold.credit_offers."""
         from src.scoring import score_and_generate_offers
 
-        result = score_and_generate_offers(reference_date=ds)
+        result = score_and_generate_offers(reference_date=ds, db_uri=_resolve_credit_db_uri())
         _safe_audit(
             context,
             status="SUCCESS",
@@ -191,7 +215,7 @@ def credit_offer_pipeline():
         """Valida consistência entre camadas e ausência de duplicidades para o lote ds."""
         from src.db import get_engine, read_sql_df
 
-        engine = get_engine()
+        engine = get_engine(_resolve_credit_db_uri())
         counts_df = read_sql_df(
             engine,
             """
@@ -225,12 +249,27 @@ def credit_offer_pipeline():
         log.info("Validação final OK para ds=%s: %s", ds, summary)
         return summary
 
-    bronze_meta = ingest_bronze()
-    silver_meta = transform_silver(bronze_meta)
-    features_meta = build_features(silver_meta)
-    train_meta = train_models(features_meta)
-    offer_meta = score_and_offer(train_meta)
-    validate_outputs(offer_meta)
+    with TaskGroup(
+        group_id="medallion_etl",
+        tooltip="Camadas Medalhão: Bronze, Silver e Gold Features",
+        prefix_group_id=False,
+        ui_color="#0D6E6E",
+        ui_fgcolor="#FFFFFF",
+    ):
+        bronze_meta = ingest_bronze()
+        silver_meta = transform_silver(bronze_meta)
+        features_meta = build_features(silver_meta)
+
+    with TaskGroup(
+        group_id="mlops_credito",
+        tooltip="Treino no MLflow, Scoring e Gate de Qualidade",
+        prefix_group_id=False,
+        ui_color="#0D2D4E",
+        ui_fgcolor="#FFFFFF",
+    ):
+        train_meta = train_models(features_meta)
+        offer_meta = score_and_offer(train_meta)
+        validate_outputs(offer_meta)
 
 
 credit_offer_pipeline()

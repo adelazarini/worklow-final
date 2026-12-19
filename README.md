@@ -30,12 +30,16 @@ flowchart LR
 
     subgraph AF["Apache Airflow (LocalExecutor | @daily)"]
         direction LR
-        T1["1. ingest_bronze<br/>(retries + backoff)"]
-        T2["2. transform_silver<br/>(limpeza + dedup)"]
-        T3["3. build_features<br/>(atributos bancários)"]
-        T4["4. train_models<br/>(3 modelos + MLflow)"]
-        T5["5. score_and_offer<br/>(motor de oferta)"]
-        T6["6. validate_outputs<br/>(data quality gate)"]
+        subgraph G1["TaskGroup: medallion_etl"]
+            T1["1. ingest_bronze<br/>(retries + backoff)"]
+            T2["2. transform_silver<br/>(limpeza + dedup)"]
+            T3["3. build_features<br/>(atributos bancários)"]
+        end
+        subgraph G2["TaskGroup: mlops_credito"]
+            T4["4. train_models<br/>(3 modelos + MLflow)"]
+            T5["5. score_and_offer<br/>(motor de oferta)"]
+            T6["6. validate_outputs<br/>(data quality gate)"]
+        end
         T1 --> T2 --> T3 --> T4 --> T5 --> T6
     end
 
@@ -65,7 +69,7 @@ flowchart LR
 
 | Componente / Camada | Tecnologia | Responsabilidade |
 |---|---|---|
-| **Orquestrador** | Apache Airflow `2.10.5` (`LocalExecutor`) | Agendamento `@daily`, dependências, retries com backoff, callbacks de ciclo de vida e UI (`:8080`) |
+| **Orquestrador** | Apache Airflow `2.10.5` (`LocalExecutor`) | Agendamento `@daily`, dois `TaskGroup`s (`medallion_etl` e `mlops_credito`), retries com backoff, Connection `credit_db`, callbacks e UI (`:8080`) |
 | **Tracking & Registry** | MLflow `2.17.2` (`--serve-artifacts`) | Rastreamento de experimentos, artefatos visuais (ROC, matriz de confusão, distribuição de PD) e versionamento `@champion` (`:5001` no host → `:5000` no container) |
 | **Banco de Dados** | PostgreSQL `16` | Três bancos isolados: `airflow` (metadados do orquestrador), `mlflow` (experimentos/registry) e `credit` (Medalhão + auditoria) |
 | **Camada Bronze** | `bronze.credit_applications` | Carga fiel do lote diário por `(customer_id, reference_date)` com rastreabilidade (`batch_slot`, `ingested_at`) |
@@ -113,7 +117,8 @@ O modelo estima a **Probabilidade de Default (`pd_score`)**, convertida em um **
 
 | Decisão | Alternativa descartada | Justificativa técnica |
 |---|---|---|
-| **Apache Airflow (`LocalExecutor`)** | Prefect / `SequentialExecutor` | O problema é tipicamente **batch agendado (`@daily`)** com backfills por `ds` e forte adoção em ambientes bancários. `LocalExecutor` permite paralelismo real com metadados no Postgres sem a complexidade adicional de Redis/Celery. |
+| **Apache Airflow (`LocalExecutor` + `TaskGroup`)** | Prefect / `CeleryExecutor` / `SequentialExecutor` | O problema é **batch diário (`@daily`)** orientado à data lógica (`ds`) com *backfills* controlados — ponto forte do Airflow (enquanto Prefect brilha mais em fluxos *event-driven*). `LocalExecutor` entrega paralelismo no Postgres sem exigir Redis/Celery; os `TaskGroup`s com `prefix_group_id=False` organizam o grafo sem alterar `task_id`s de auditoria. |
+| **Connection `credit_db` resolvida na DAG** | Senha fixa em código / acoplamento de `src/` ao Hook | O `airflow-init` cadastra a Airflow Connection `credit_db` (criptografada com `AIRFLOW__CORE__FERNET_KEY`), e a DAG resolve a URI via `BaseHook`. Os módulos em `src/` seguem em Python puro aceitando `db_uri`, mantendo total testabilidade fora do Airflow. |
 | **Idempotência por `UPSERT` + PK composta `(customer_id, reference_date)`** | `APPEND` simples ou `TRUNCATE` total | `APPEND` duplicaria ofertas ao reprocessar um dia; `TRUNCATE` apagaria o histórico de datas anteriores. O `INSERT ... ON CONFLICT DO UPDATE` em `src/db.py` permite re-executar qualquer `ds` sem duplicidade e preserva a série histórica. |
 | **Resiliência com backoff + `simulate_transient_failure`** | Apenas falha seca sem retry | Tasks configuradas com `retries=3`, `retry_delay=15s`, `retry_exponential_backoff=True`, `on_retry_callback` e `on_failure_callback` gravando auditoria em `gold.pipeline_audit_log`. O parâmetro `simulate_transient_failure` permite testar o retry em produção controlada ou demonstração. |
 | **Sem `class_weight="balanced"` nos classificadores** | Balanceamento sintético de pesos | Pesos artificiais distorcem `predict_proba` para perto de `0.50`, quebrando os limiares da política de crédito (`0.12`, `0.22`, `0.35`). Manter o prior natural preserva a calibração da PD (medida via `brier_score`), mantendo alta discriminação (`roc_auc` e `ks_statistic`). |
@@ -197,7 +202,7 @@ docker compose exec airflow-scheduler python -m unittest discover -s tests -v
 
 ```text
 ├── dags/
-│   └── credit_offer_pipeline.py   # DAG Airflow (orquestração, retries, callbacks, quality gate)
+│   └── credit_offer_pipeline.py   # DAG Airflow (TaskGroups, Connection credit_db, retries, callbacks)
 ├── src/
 │   ├── config.py                  # Parâmetros centralizados e listas de features
 │   ├── db.py                      # Engine SQLAlchemy, UPSERT idempotente e auditoria
@@ -209,6 +214,7 @@ docker compose exec airflow-scheduler python -m unittest discover -s tests -v
 │   └── scoring.py                 # Scoring com @champion e resumo executivo do lote
 ├── tests/
 │   ├── test_credit_policy.py      # Testes da política bancária de concessão
+│   ├── test_dag_integrity.py      # Testes de topologia da DAG, TaskGroups e Connection credit_db
 │   ├── test_pipeline_transforms.py# Testes de Silver, Features e particionamento
 │   └── test_train_idempotency.py  # Testes de hash dos dados e idempotência no MLflow
 ├── docs/
@@ -234,7 +240,7 @@ docker compose exec airflow-scheduler python -m unittest discover -s tests -v
 | **Agendamento ou trigger** | DAG `@daily` com suporte a execução manual parametrizada (`params`) |
 | **Resiliência** | `retries=3`, backoff exponencial, `on_retry_callback`, `on_failure_callback` e `simulate_transient_failure` |
 | **Idempotência** | `UPSERT` (`ON CONFLICT DO UPDATE`) por `(customer_id, reference_date)` em todas as camadas + treino reaproveitado no MLflow para a mesma data/base |
-| **Modularidade** | Orquestração desacoplada em `dags/` e regras de domínio testáveis em `src/` |
+| **Modularidade** | Orquestração desacoplada em `dags/` (com `TaskGroup`s e Connection `credit_db`) e domínio testável em `src/` (`16` testes com `unittest`) |
 | **Persistência** | PostgreSQL (`bronze`, `silver`, `gold`) + MLflow Tracking/Model Registry |
 | **Observabilidade** | Airflow UI (`:8080`), MLflow UI (`:5001`), métricas/gráficos e `gold.pipeline_audit_log` |
 | **Docker** | Stack completa reproduzível com `docker compose up --build` |

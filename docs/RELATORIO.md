@@ -21,7 +21,7 @@ O projeto implementa, de ponta a ponta, o processo que um banco executa para **d
 | Separação entre faixas de risco | Inadimplência real de **4,5 % (faixa A)** a **58,9 % (faixa D)** |
 | Idempotência | Reexecutar um dia (2026-12-15) mantém 3.000 linhas/3.000 clientes únicos e **não cria nova versão de modelo** |
 | Resiliência | Falha simulada → retry automático (delay de 15 s) → sucesso na 2ª tentativa, tudo auditado |
-| Testes unitários | 13/13 passando |
+| Testes unitários | 16/16 passando |
 
 ---
 
@@ -67,7 +67,13 @@ flowchart LR
 
     subgraph AF["Apache Airflow — LocalExecutor — @daily"]
         direction LR
-        T1["ingest_bronze"] --> T2["transform_silver"] --> T3["build_features"] --> T4["train_models"] --> T5["score_and_offer"] --> T6["validate_outputs"]
+        subgraph G1["TaskGroup: medallion_etl"]
+            T1["ingest_bronze"] --> T2["transform_silver"] --> T3["build_features"]
+        end
+        subgraph G2["TaskGroup: mlops_credito"]
+            T4["train_models"] --> T5["score_and_offer"] --> T6["validate_outputs"]
+        end
+        T3 --> T4
     end
 
     subgraph PG["PostgreSQL 16 — banco credit"]
@@ -97,7 +103,7 @@ flowchart LR
 |---|---|---|---|
 | `postgres` | `postgres:16` | 5433 | Três bancos: `airflow`, `mlflow`, `credit` |
 | `mlflow` | `python:3.11-slim` + MLflow 2.17.2 | 5001 | Tracking server e Model Registry (`--serve-artifacts`) |
-| `airflow-init` | Airflow 2.10.5 | — | Migra o banco e cria o usuário admin |
+| `airflow-init` | Airflow 2.10.5 | — | Migra o banco, cria o usuário admin e cadastra a Connection `credit_db` |
 | `airflow-webserver` | Airflow 2.10.5 | 8080 | Interface de observabilidade |
 | `airflow-scheduler` | Airflow 2.10.5 | — | Agendamento e execução (`LocalExecutor`) |
 
@@ -118,7 +124,7 @@ A chave composta é a base da idempotência: todo `INSERT` usa `ON CONFLICT (...
 
 ## 5. Orquestração (Airflow)
 
-A DAG `credit_offer_pipeline` roda `@daily`, com `max_active_runs=1` e `catchup=False`.
+A DAG `credit_offer_pipeline` roda `@daily`, com `max_active_runs=1` e `catchup=False`, organizada em dois `TaskGroup`s (`medallion_etl` e `mlops_credito`, ambos com `prefix_group_id=False` para manter `task_id`s limpos na auditoria e no histórico). A conexão com o banco `credit` é gerenciada pela Airflow Connection `credit_db` (via `BaseHook` na DAG), preservando os módulos `src/` independentes do runtime do Airflow.
 
 | # | Tarefa | O que faz | Saída (execução de 3.000 clientes) |
 |---|---|---|---|
@@ -129,7 +135,7 @@ A DAG `credit_offer_pipeline` roda `@daily`, com `max_active_runs=1` e `catchup=
 | 5 | `score_and_offer` | Pontua com o `@champion` e aplica a política | 3.000 ofertas |
 | 6 | `validate_outputs` | Garante que as contagens batem entre camadas e não há duplicidade | Falha a DAG se houver inconsistência |
 
-**Resiliência.** `retries=3`, `retry_delay=15 s` com backoff exponencial (teto de 2 min), `on_retry_callback` e `on_failure_callback`. Ambos gravam em `gold.pipeline_audit_log`. A tarefa `ingest_bronze` aceita o parâmetro `simulate_transient_failure`, que força um `ConnectionError` na primeira tentativa, para demonstrar o retry sem depender de uma falha real.
+**Resiliência e auditoria.** `retries=3`, `retry_delay=15 s` com backoff exponencial (teto de 2 min), `on_retry_callback` e `on_failure_callback` gravando em `gold.pipeline_audit_log`. O status `SUCCESS` é gravado explicitamente por `_safe_audit` dentro de cada tarefa (em vez de um `on_success_callback` genérico) para registrar exatamente `rows_affected` e metadados sem duplicar linhas de log. A tarefa `ingest_bronze` aceita `simulate_transient_failure`, forçando `ConnectionError` na tentativa 1 para demonstrar o retry sem depender de uma falha real.
 
 **Parâmetros em tempo de execução** (botão *Trigger DAG w/ config*): `simulate_transient_failure` (booleano) e `batch_slot` (0–9, opcional).
 
@@ -226,7 +232,7 @@ A inadimplência cresce de forma monotônica com a faixa, de 4,5 % a 58,9 %, uma
 | **Agendamento** | `schedule="@daily"`; a primeira execução dispara sozinha ao subir a stack | Run `scheduled__2026-12-15` concluída em ≈ 17 s |
 | **Resiliência** | `retries=3`, backoff exponencial, callbacks de retry e falha | §9.2: evento `RETRY` às 11:39:21 UTC, sucesso às 11:39:50 UTC |
 | **Idempotência** | UPSERT por chave composta em todas as tabelas; treino reaproveitado no MLflow | §9.3: 3.000 linhas antes e depois; registry segue com 2 versões |
-| **Modularidade** | DAG fina em `dags/`; regras de negócio em `src/` (um módulo por camada) | 13 testes unitários cobrindo política, Silver, features, particionamento e hash de treino |
+| **Modularidade** | DAG fina em `dags/` (`TaskGroup` + Connection `credit_db`); regras de negócio em `src/` | 16 testes unitários cobrindo política, Silver, features, hash de treino e integridade da DAG |
 | **Persistência** | Postgres (Medalhão + auditoria) e MLflow (métricas, artefatos, Registry) | Volumes `pgdata` e `mlflow-artifacts` |
 | **Observabilidade** | UI do Airflow, UI do MLflow e `gold.pipeline_audit_log` | Trilha completa de eventos `SUCCESS` e `RETRY` registrados em Postgres |
 | **Docker** | Tudo sobe com `docker compose up --build`; não é preciso `.env` | Stack saudável em ≈ 25 s |
@@ -286,7 +292,8 @@ A primeira rodada de testes expôs dois problemas que os testes unitários não 
 
 | Decisão | Alternativa descartada | Justificativa |
 |---|---|---|
-| **Airflow** | Prefect | O problema é **batch agendado** com reprocessamento por data (`ds`), caso de uso central do Airflow. A UI de grid/Gantt ajuda a demonstrar retries e reexecuções. |
+| **Airflow (`@daily` + `TaskGroup`)** | Prefect | O problema é **batch agendado** com reprocessamento por data (`ds`) e backfills idempotentes, caso de uso central do Airflow (enquanto Prefect brilha mais em fluxos *event-driven*). Os `TaskGroup`s organizam visualmente ETL e MLOps na UI. |
+| **Connection `credit_db` na DAG** | Senha fixa em código / Hook dentro de `src/` | Credencial centralizada na Connection `credit_db` (UI do Airflow, criptografada com Fernet) resolvida pela DAG, mantendo `src/` 100% em Python puro e testável via `unittest`. |
 | **`LocalExecutor`** | Celery / Kubernetes | Dá paralelismo real sem Redis ou workers extras. A escala do projeto não justifica mais infraestrutura. |
 | **UPSERT por chave composta** | `APPEND` ou `TRUNCATE` | `APPEND` duplicaria dados; `TRUNCATE` apagaria o histórico das outras datas. |
 | **Treino idempotente no MLflow** | Criar uma run a cada execução | Evita poluir o Registry com versões idênticas e mantém a rastreabilidade (uma versão = uma data + uma base). |
@@ -303,9 +310,9 @@ A primeira rodada de testes expôs dois problemas que os testes unitários não 
 1. **Treino e score sobre os mesmos clientes.** O pipeline pontua clientes que também estão na base de treino. Em produção, o score seria de novos solicitantes, e a avaliação deveria usar validação temporal (*out-of-time*).
 2. **Chegada de dados simulada.** O dataset é estático (2005, Taiwan); os "lotes diários" são partições dele, não dados novos de verdade. Os valores são NT\$, e o relatório os exibe como números sem conversão cambial.
 3. **Política de crédito didática.** Faixas, multiplicadores e taxas são ilustrativos, sem custo de capital, perda esperada nem regulação (por exemplo, explicabilidade de decisão).
-4. **Sem monitoramento de *drift*.** Um próximo passo natural é detectar mudança na distribuição dos dados e disparar retreino (tema 4.4 do enunciado).
+4. **Sem monitoramento de *drift*.** Um próximo passo natural é detectar mudança na distribuição dos dados de entrada/predições e acionar re-treino automático quando limites configurados forem violados.
 5. **Atributo sensível.** `sex`, `education` e `marriage` entram no modelo. Em um contexto real de crédito isso exigiria uma análise de viés e justiça, e provavelmente a remoção desses atributos.
-6. **Segredos.** As senhas padrão (`credit`/`admin`) servem para demonstração; em produção iriam para um *secrets backend*.
+6. **Segredos em produção.** A Connection `credit_db` já tira a senha do código da DAG no Airflow (criptografada via Fernet); em produção real, as variáveis de ambiente e o cofre iriam para um *secrets backend* dedicado (Vault / Cloud Secrets Manager).
 
 ---
 

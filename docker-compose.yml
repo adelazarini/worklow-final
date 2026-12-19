@@ -7,6 +7,7 @@ x-airflow-common: &airflow-common
       required: false
   environment: &airflow-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfd7cA=}
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-credit}:${POSTGRES_PASSWORD:-credit}@postgres:5432/airflow
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
@@ -72,8 +73,12 @@ services:
     <<: *airflow-common
     command: >
       bash -c "airflow db migrate &&
-      airflow users create --username ${AIRFLOW_ADMIN_USER:-admin} --password ${AIRFLOW_ADMIN_PASSWORD:-admin}
-      --firstname Admin --lastname User --role Admin --email admin@example.com || true"
+      (airflow users create --username ${AIRFLOW_ADMIN_USER:-admin} --password ${AIRFLOW_ADMIN_PASSWORD:-admin}
+      --firstname Admin --lastname User --role Admin --email admin@example.com || true) &&
+      (airflow connections delete credit_db >/dev/null 2>&1 || true) &&
+      airflow connections add credit_db --conn-type postgres --conn-host postgres
+      --conn-login ${POSTGRES_USER:-credit} --conn-password ${POSTGRES_PASSWORD:-credit}
+      --conn-schema credit --conn-port 5432"
     restart: "no"
 
   airflow-webserver:
