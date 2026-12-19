@@ -4,9 +4,9 @@ Projeto final da disciplina de **Orquestração de Workflow** (Pós-graduação 
 
 > **Autor:** André Luís da Silva Lazarini · **Professor:** Reinaldo Carlos Mendes · **Repositório:** <https://github.com/adelazarini/worklow-final>
 >
-> **Pitch em Vídeo (5–10 min):** https://youtu.be/HfwsBKW908I
+> **Pitch em Vídeo (5–10 min):** <https://youtu.be/HfwsBKW908I>
 >
-> **Relatório técnico completo:** [`docs/RELATORIO.md`](docs/RELATORIO.md) · **Apresentação (slides PDF):** [`docs/APRESENTACAO.pdf`](docs/APRESENTACAO.pdf)
+> **Relatório técnico completo:** [`docs/RELATORIO.md`](docs/RELATORIO.md) · **Artigo (PDF):** [`docs/ARTIGO.pdf`](docs/ARTIGO.pdf) · **Apresentação (slides PDF):** [`docs/APRESENTACAO.pdf`](docs/APRESENTACAO.pdf)
 
 ---
 
@@ -219,6 +219,7 @@ docker compose exec airflow-scheduler python -m unittest discover -s tests -v
 │   └── test_train_idempotency.py  # Testes de hash dos dados e idempotência no MLflow
 ├── docs/
 │   ├── APRESENTACAO.pdf           # Apresentação executiva (10 slides 16:9 em PDF)
+│   ├── ARTIGO.pdf                 # Artigo técnico-científico consolidado em PDF
 │   └── RELATORIO.md               # Relatório técnico com métricas e evidências
 ├── docker/
 │   └── postgres/init.sql          # Criação dos 3 bancos, schemas Medalhão, tabelas e view
