@@ -4,7 +4,7 @@ Projeto final da disciplina de **Orquestração de Workflow** (Pós-graduação 
 
 > **Autor:** André Luís da Silva Lazarini · **Professor:** Reinaldo Carlos Mendes · **Repositório:** <https://github.com/adelazarini/worklow-final>
 >
-> **Pitch em Vídeo (5–10 min): https://youtu.be/HfwsBKW908I
+> **Pitch em Vídeo (5–10 min):** https://youtu.be/HfwsBKW908I
 >
 > **Relatório técnico completo:** [`docs/RELATORIO.md`](docs/RELATORIO.md) · **Apresentação (slides PDF):** [`docs/APRESENTACAO.pdf`](docs/APRESENTACAO.pdf)
 
